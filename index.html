@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>暴走胡蘿蔔</title>
+    <style>
+        body { margin: 0; background: #0a0a12; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: '微軟正黑體', sans-serif; }
+        canvas { image-rendering: pixelated; border: 4px solid #3d3d4d; background: linear-gradient(to bottom, #1a1a2e, #0f0f1a); box-shadow: 0 0 50px rgba(0,0,0,0.5); }
+        
+        /* UI 佈局 */
+        .ui-top { position: absolute; top: 30px; width: 1060px; display: flex; justify-content: space-between; pointer-events: none; z-index: 10; }
+        .stat { background: rgba(0,0,0,0.85); border: 3px solid #f1c40f; padding: 12px 25px; color: #fff; border-radius: 12px; font-size: 28px; font-weight: bold; }
+        
+        /* 左下角操作說明 */
+        .controls-hint { 
+            position: absolute; bottom: 30px; left: 30px; 
+            background: rgba(0,0,0,0.7); border: 2px solid rgba(255,255,255,0.2); 
+            padding: 15px; color: #fff; border-radius: 12px; font-size: 16px; line-height: 1.6;
+            pointer-events: none; z-index: 10;
+        }
+        .key { background: #eee; color: #333; padding: 2px 8px; border-radius: 4px; font-weight: bold; margin: 0 3px; font-size: 14px; }
+
+        #overlay { display: none; position: absolute; background: rgba(0,0,0,0.95); color: white; padding: 60px; text-align: center; border: 4px solid #55efc4; border-radius: 20px; z-index: 100; }
+        button { padding: 12px 30px; cursor: pointer; background: #55efc4; border: none; color: #1a1a2e; font-weight: bold; border-radius: 8px; font-size: 18px; margin-top: 20px; }
+    </style>
+</head>
+<body>
+    <div class="ui-top">
+        <div class="stat">❤️ HP: <span id="hp">100</span></div>
+        <div class="stat">✨ SCORE: <span id="score">0</span></div>
+    </div>
+
+    <div class="controls-hint">
+        <div><span class="key">A</span> <span class="key">D</span> 左 右 移 動</div>
+        <div><span class="key">SPACE</span> 跳 躍</div>
+        <div><span class="key">滑鼠左鍵</span> 揮 砍 攻 擊</div>
+    </div>
+
+    <div id="overlay">
+        <h1 id="over-title">🥕 MISSION CLEAR! 🥕</h1>
+        <p id="final-rank" style="font-size: 20px; color: #f1c40f;"></p>
+        <button onclick="location.reload()">再次挑戰</button>
+    </div>
+    
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = 1100; canvas.height = 600;
+
+        const WORLD_W = 8000; const GRAVITY = 0.6;
+        let score = 0; let camX = 0; let isEnd = false; let keys = {};
+        let frameCount = 0;
+
+        // 玩家速度從 5.5 下修至 4.0
+        let p = { x: 200, y: 300, w: 50, h: 50, vx: 0, vy: 0, hp: 100, grounded: false, atkTimer: 0, invul: 0, dir: 1, moveSpeed: 4.0 };
+
+        const platforms = [];
+        const movingPlatforms = [];
+        const enemies = [];
+        const collectibles = [];
+        const stalactites = [];
+
+        // 生成地圖
+        for(let i=0; i<70; i++) {
+            let py = 460 + Math.sin(i*0.8)*30;
+            let isGap = (i % 15 >= 11 && i % 15 <= 12);
+            if(!isGap) {
+                platforms.push({ x: i * 145, y: py, w: 147, h: 600 });
+                if(i % 5 === 2) collectibles.push({ x: i * 145 + 60, y: py - 35, collected: false });
+            } else if(i % 15 === 11) {
+                movingPlatforms.push({ x: i * 145, y: py - 120, w: 160, h: 30, startX: i * 145, startY: py - 120, range: 200, speed: 2, dir: 1, type: (i % 2 === 0 ? 'H' : 'V') });
+            }
+            if(i % 4 === 0) stalactites.push({ x: i * 145 + 20, y: 0, w: 40, h: 100 + Math.random()*150 });
+        }
+
+        // 怪物初始化
+        platforms.forEach((pl, index) => {
+            if(index > 3 && index % 5 === 0) {
+                let type = (index % 10 === 0) ? 'spike' : 'slime';
+                enemies.push({ x: pl.x + 40, y: pl.y - 60, w: 60, h: 50, type: type, hp: 3, hitTimer: 0, dead: false, vx: (type === 'slime' ? -1.8 : 0), vy: 0 });
+            }
+        });
+
+        window.onkeydown = (e) => { keys[e.code] = true; if(e.code==='KeyA') p.dir=-1; if(e.code==='KeyD') p.dir=1; };
+        window.onkeyup = (e) => keys[e.code] = false;
+        window.onmousedown = () => { if(p.atkTimer <= 0) p.atkTimer = 15; };
+
+        function applyPhysics(obj, isPlayer) {
+            obj.vy += GRAVITY; obj.y += obj.vy; obj.x += (obj.vx || 0);
+            obj.grounded = false;
+            movingPlatforms.forEach(mp => {
+                if (obj.x + obj.w > mp.x && obj.x < mp.x + mp.w && obj.y + obj.h >= mp.y && obj.y + obj.h <= mp.y + 25 + Math.abs(obj.vy)) {
+                    obj.y = mp.y - obj.h; obj.vy = 0; obj.grounded = true;
+                    if(isPlayer) { if(mp.type === 'H') obj.x += mp.speed * mp.dir; else obj.y += mp.speed * mp.dir; }
+                }
+            });
+            platforms.forEach(pl => {
+                if (obj.x + obj.w > pl.x + 5 && obj.x < pl.x + pl.w - 5) {
+                    if (obj.y + obj.h >= pl.y && obj.y + obj.h <= pl.y + 20 + Math.abs(obj.vy)) {
+                        obj.y = pl.y - obj.h; obj.vy = 0; obj.grounded = true;
+                    }
+                }
+                if (obj.y + obj.h > pl.y + 10) {
+                    if (obj.x + obj.w > pl.x && obj.x < pl.x + 10) obj.x = pl.x - obj.w;
+                    if (obj.x < pl.x + pl.w && obj.x + obj.w > pl.x + pl.w - 10) obj.x = pl.x + pl.w;
+                }
+            });
+        }
+
+        function drawGrassPlatform(pl) {
+            ctx.fillStyle = "#3d2b1f"; ctx.fillRect(pl.x, pl.y, pl.w, pl.h);
+            ctx.fillStyle = "#2ecc71"; ctx.fillRect(pl.x, pl.y, pl.w, 15);
+            ctx.fillStyle = "#27ae60"; ctx.fillRect(pl.x, pl.y + 15, pl.w, 5);
+            ctx.fillStyle = "#2ecc71";
+            for(let i=0; i < pl.w; i+=12) { ctx.fillRect(pl.x + i, pl.y - 4, 6, 4); }
+        }
+
+        function drawFlower(c) {
+            ctx.save(); ctx.translate(c.x + 15, c.y + 15);
+            ctx.fillStyle = "#27ae60"; ctx.fillRect(-1, 5, 2, 8);
+            ctx.fillStyle = "#f1c40f";
+            for(let i=0; i<5; i++) {
+                ctx.rotate((Math.PI * 2) / 5);
+                ctx.beginPath(); ctx.ellipse(0, -6, 4, 6, 0, 0, Math.PI*2); ctx.fill();
+            }
+            ctx.fillStyle = "#e67e22"; ctx.beginPath(); ctx.arc(0, 0, 3, 0, Math.PI*2); ctx.fill();
+            ctx.restore();
+        }
+
+        function drawMultiSpike(en) {
+            ctx.save(); ctx.translate(en.x + 30, en.y + 25);
+            ctx.fillStyle = "#535c68"; ctx.fillRect(-28, 18, 56, 8);
+            let g = ctx.createLinearGradient(-30, 0, 30, 0);
+            g.addColorStop(0, "#95a5a6"); g.addColorStop(0.5, "#ffffff"); g.addColorStop(1, "#7f8c8d");
+            ctx.fillStyle = g;
+            [[-18, 18, 12], [0, 28, 20], [18, 18, 12]].forEach(s => {
+                ctx.beginPath(); ctx.moveTo(s[0]-s[2]/2, 18); ctx.lineTo(s[0], 18-s[1]); ctx.lineTo(s[0]+s[2]/2, 18); ctx.fill();
+            });
+            ctx.restore();
+        }
+
+        function drawGrowingCarrot(x, y) {
+            ctx.save();
+            let sizeFactor = 1 + (score / 4000); 
+            let w = 70 * sizeFactor; let h = 130 * sizeFactor;
+            let drawY = y - (h - 130);
+            let g = ctx.createLinearGradient(x, drawY, x + w, drawY);
+            g.addColorStop(0, "#e67e22"); g.addColorStop(0.3, "#ff9f43"); g.addColorStop(1, "#d35400");
+            ctx.fillStyle = g; ctx.beginPath(); ctx.moveTo(x, drawY); ctx.lineTo(x + w, drawY); ctx.lineTo(x + w/2, drawY + h); ctx.fill();
+            ctx.fillStyle = "#2ecc71";
+            for(let i = -1; i <= 1; i++) {
+                ctx.save(); ctx.translate(x + w/2, drawY); ctx.rotate(i * 0.4);
+                ctx.beginPath(); ctx.ellipse(0, -25 * sizeFactor, 12 * sizeFactor, 30 * sizeFactor, 0, 0, Math.PI*2); ctx.fill();
+                ctx.restore();
+            }
+            ctx.restore();
+        }
+
+        function update() {
+            if(isEnd) return; frameCount++;
+            
+            // 水平速度調降
+            p.vx = keys['KeyA'] ? -p.moveSpeed : (keys['KeyD'] ? p.moveSpeed : 0);
+            if(keys['Space'] && p.grounded) { p.vy = -15.5; p.grounded = false; }
+            applyPhysics(p, true);
+
+            movingPlatforms.forEach(mp => {
+                if(mp.type === 'H') { mp.x += mp.speed * mp.dir; if(Math.abs(mp.x - mp.startX) > mp.range) mp.dir *= -1; }
+                else { mp.y += mp.speed * mp.dir; if(Math.abs(mp.y - mp.startY) > mp.range) mp.dir *= -1; }
+            });
+
+            enemies.forEach(en => {
+                if(en.dead) return; applyPhysics(en, false);
+                if(en.type === 'slime') {
+                    if(Math.abs(p.x - en.x) < 450) {
+                        en.vx = (p.x > en.x ? 1.8 : -1.8);
+                        if(en.grounded && Math.random() < 0.03) en.vy = -9;
+                    } else en.vx = -1.2;
+                }
+                if(p.atkTimer > 0) {
+                    let atkReach = p.x + 25 + (p.dir * 55);
+                    if(Math.abs(atkReach - (en.x + 30)) < 95 && Math.abs(p.y - en.y) < 70 && en.hitTimer === 0) {
+                        en.hp--; en.hitTimer = 15; if(en.hp <= 0) { en.dead = true; score += 500; }
+                    }
+                }
+                if(en.hitTimer > 0) en.hitTimer--;
+                if(p.invul <= 0 && Math.abs(p.x - en.x) < 35 && Math.abs(p.y - en.y) < 35) { p.hp -= 20; p.invul = 60; p.vy = -7; }
+            });
+
+            collectibles.forEach(c => { if(!c.collected && Math.abs(p.x - c.x) < 50 && Math.abs(p.y - c.y) < 50) { c.collected = true; score += 200; }});
+            if(p.atkTimer > 0) p.atkTimer--; if(p.invul > 0) p.invul--;
+            camX = p.x - canvas.width/2; camX = Math.max(0, Math.min(camX, WORLD_W - canvas.width));
+            
+            if(p.hp <= 0 || p.y > 750) { isEnd = true; document.getElementById('overlay').style.display = "block"; document.getElementById('over-title').innerText = "再接再厲！"; }
+            if(p.x > 7800) { isEnd = true; document.getElementById('overlay').style.display = "block"; document.getElementById('final-rank').innerText = "你培育出了重量級胡蘿蔔！總分: " + score; }
+            draw(); requestAnimationFrame(update);
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.save(); ctx.translate(-camX, 0);
+            
+            stalactites.forEach(s => {
+                ctx.fillStyle = "#2c3e50"; ctx.beginPath(); ctx.moveTo(s.x, 0); ctx.lineTo(s.x + s.w, 0); ctx.lineTo(s.x + s.w/2, s.h); ctx.fill();
+            });
+            platforms.forEach(pl => drawGrassPlatform(pl));
+            movingPlatforms.forEach(mp => { ctx.fillStyle = "#16a085"; ctx.fillRect(mp.x, mp.y, mp.w, mp.h); ctx.fillStyle = "#1abc9c"; ctx.fillRect(mp.x, mp.y, mp.w, 6); });
+            collectibles.forEach(c => { if(!c.collected) drawFlower(c); });
+            enemies.forEach(en => { 
+                if(!en.dead) {
+                    if(en.type === 'slime') {
+                        ctx.save(); ctx.translate(en.x + 30, en.y + 25);
+                        let breathe = Math.sin(frameCount * 0.1) * 2;
+                        let g = ctx.createRadialGradient(0, -5, 2, 0, 0, 30);
+                        g.addColorStop(0, en.hitTimer > 0 ? "#fff" : "#a29bfe"); g.addColorStop(1, en.hitTimer > 0 ? "#ddd" : "#4834d4");
+                        ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(0, 10 + breathe/2, 32 + breathe, 22 - breathe, 0, 0, Math.PI*2); ctx.fill();
+                        ctx.fillStyle = "#fff"; ctx.fillRect(-10, 5, 4, 4); ctx.restore();
+                    } else drawMultiSpike(en);
+                }
+            });
+            
+            drawGrowingCarrot(7820, 330);
+
+            // 玩家繪製
+            ctx.save(); ctx.translate(p.x + 25, p.y + 25);
+            if(p.invul % 6 > 3) ctx.globalAlpha = 0.4;
+            ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.ellipse(0, 5, 25, 21, 0, 0, Math.PI*2); ctx.fill();
+            [-12, 12].forEach(ex => { ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.ellipse(ex, -22, 6, 16, 0, 0, Math.PI*2); ctx.fill(); });
+            let look = p.dir * 6; ctx.fillStyle = "#000"; ctx.fillRect(look-10, 5, 4, 8); ctx.fillRect(look+6, 5, 4, 8);
+            if(p.atkTimer > 0) {
+                ctx.strokeStyle = `rgba(255, 255, 255, ${p.atkTimer / 15})`; ctx.lineWidth = 6; ctx.lineCap = "round"; ctx.beginPath();
+                ctx.arc(p.dir * 45, 0, 42, p.dir === 1 ? -1 : Math.PI - 1, p.dir === 1 ? 1 : Math.PI + 1); ctx.stroke();
+            }
+            ctx.restore(); ctx.restore();
+            
+            document.getElementById('hp').innerText = p.hp;
+            document.getElementById('score').innerText = score;
+        }
+        update();
+    </script>
+</body>
+</html>
